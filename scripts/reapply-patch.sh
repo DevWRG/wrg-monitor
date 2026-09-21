@@ -1,31 +1,62 @@
 #!/bin/bash
 # ============================================================
-# WRG Monitor — Re-apply openclaw inbound-message tap
-# Jalankan setelah openclaw di-update (pnpm/npm i -g openclaw).
+# WRG Monitor - Re-apply openclaw inbound-message tap
+# Jalankan setelah openclaw di-update (npm i -g openclaw, atau
+# openclaw plugins install @openclaw/whatsapp@<versi>).
 # Idempotent: cek dulu, hanya patch kalau belum ada.
+#
+# CATATAN LAYOUT (2026-09-21):
+#   openclaw <= 2026.5.x : ~/.openclaw/npm/node_modules/@openclaw/whatsapp/
+#                            dist/monitor-*.js
+#   openclaw >= 2026.9.x : ~/.openclaw/npm/projects/openclaw-whatsapp-*/
+#                            node_modules/@openclaw/whatsapp/dist/.setup/monitor-*.mjs
+#
+#   Nama direktori projects/ memuat hash yang BERUBAH tiap install ulang, jadi
+#   wajib di-glob. Skrip versi lama hanya menyasar layout 2026.5.x; waktu plugin
+#   naik ke 2026.9.5 tap-nya tertimpa dan inbound mati SENYAP - gateway tetap
+#   "healthy", capture berhenti tanpa satu pun error. Karena itu skrip ini kini:
+#     (a) mencari di kedua layout,
+#     (b) memverifikasi kandidat benar-benar memuat jangkar "inbound message",
+#     (c) menambal SEMUA salinan (install ulang meninggalkan projects/ lama).
 # ============================================================
 
-set -e
+set -euo pipefail
 
-PLUGIN_DIR="$HOME/.openclaw/npm/node_modules/@openclaw/whatsapp/dist"
-TARGET="$(ls "$PLUGIN_DIR"/monitor-*.js 2>/dev/null | head -1)"
-if [ -z "$TARGET" ]; then
-  echo "Could not find monitor-*.js under $PLUGIN_DIR" >&2
+SENTINEL="WRG_MONITOR_TAP_V1"
+ANCHOR='"inbound message"'
+
+CANDIDATES=()
+while IFS= read -r f; do
+  [ -n "$f" ] || continue
+  case "$f" in *.wrg-orig) continue ;; esac
+  grep -q "$ANCHOR" "$f" 2>/dev/null || continue
+  CANDIDATES+=("$f")
+done < <(
+  ls -1 "$HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/whatsapp/dist/.setup/monitor-*.mjs 2>/dev/null || true
+  ls -1 "$HOME"/.openclaw/npm/node_modules/@openclaw/whatsapp/dist/monitor-*.js 2>/dev/null || true
+)
+
+if [ ${#CANDIDATES[@]} -eq 0 ]; then
+  echo "x Tidak menemukan file monitor openclaw yang memuat $ANCHOR." >&2
+  echo "  Dicari di:" >&2
+  echo "    ~/.openclaw/npm/projects/*/node_modules/@openclaw/whatsapp/dist/.setup/monitor-*.mjs" >&2
+  echo "    ~/.openclaw/npm/node_modules/@openclaw/whatsapp/dist/monitor-*.js" >&2
+  echo "  Layout plugin kemungkinan berubah lagi - tambalan perlu disesuaikan manual." >&2
   exit 1
 fi
 
-IMPORT_LINE='import { appendFileSync as _wrgAppend, mkdirSync as _wrgMkdir } from "node:fs"; // WRG_MONITOR_TAP_V1 import'
-SENTINEL="WRG_MONITOR_TAP_V1"
+RC=0
+for TARGET in "${CANDIDATES[@]}"; do
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL" "$TARGET"; then
+    echo "v Tap sudah ada: $SHORT"
+    continue
+  fi
 
-if grep -q "$SENTINEL" "$TARGET"; then
-  echo "✓ Patch already present in $(basename "$TARGET")"
-  exit 0
-fi
+  echo "-> Menambal: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig"
 
-echo "Patching $(basename "$TARGET")..."
-cp "$TARGET" "${TARGET}.wrg-orig"
-
-python3 - "$TARGET" <<'PY'
+  python3 - "$TARGET" <<'WRG_TAP_PY'
 import sys, re
 path = sys.argv[1]
 with open(path, "r") as f:
@@ -81,14 +112,30 @@ src = src[:m.end()] + patch + src[m.end():]
 with open(path, "w") as f:
     f.write(src)
 print("patch applied")
-PY
+WRG_TAP_PY
 
-if grep -q "$SENTINEL" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
-  echo "✓ Patch applied and validates. Restart gateway:"
-  echo "  GW_PID=\$(ps -axo pid,command | grep -E 'openclaw/dist/index.js gateway' | grep -v grep | awk '{print \$1}' | head -1)"
-  echo "  kill -9 \"\$GW_PID\" && sleep 3 && openclaw gateway start"
-else
-  echo "✗ Patch verification failed; restoring backup"
-  mv "${TARGET}.wrg-orig" "$TARGET"
-  exit 1
-fi
+  if grep -q "$SENTINEL" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v terpasang & sintaks valid"
+  else
+    echo "   x verifikasi gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig" "$TARGET"
+    RC=1
+  fi
+done
+
+[ "$RC" -eq 0 ] || exit "$RC"
+
+cat <<'WRG_HINT'
+
+Restart gateway supaya plugin dimuat ulang:
+  for p in $(pgrep -f openclaw-gateway); do kill $p; done
+  cd ~ && nohup openclaw gateway --port 18789 > /tmp/gw.log 2>&1 &
+
+Verifikasi:
+  grep "Listening for WhatsApp inbound" /tmp/gw.log
+  ls -lt ~/.openclaw/tmp/wrg-monitor/messages/$(date -u +%F)/ | head -3
+
+Baris "Listening" harus berbunyi "DM + all groups". Kalau "DM + N configured
+group", grup lain tidak diaktifkan untuk agen - lihat channels.whatsapp.groups
+di ~/.openclaw/openclaw.json (entri "*" = semua grup).
+WRG_HINT
