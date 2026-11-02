@@ -28,7 +28,7 @@ ANCHOR='"inbound message"'
 CANDIDATES=()
 while IFS= read -r f; do
   [ -n "$f" ] || continue
-  case "$f" in *.wrg-orig) continue ;; esac
+  case "$f" in *.wrg-orig|*.wrg-orig-v2) continue ;; esac
   grep -q "$ANCHOR" "$f" 2>/dev/null || continue
   CANDIDATES+=("$f")
 done < <(
@@ -119,6 +119,61 @@ WRG_TAP_PY
   else
     echo "   x verifikasi gagal - mengembalikan cadangan" >&2
     mv "${TARGET}.wrg-orig" "$TARGET"
+    RC=1
+  fi
+done
+
+# ============================================================
+# TAP V2 (2026-11-03) — DM #KSO dari nomor di luar allowFrom.
+# Sejak dmPolicy=allowlist, DM dari AM diblokir DIAM oleh openclaw (tanpa
+# kode pairing, Kapten tak melihatnya) dan TIDAK sampai ke tap V1 (V1 ada
+# sesudah gerbang akses). V2 menulis DM terblokir ke capture HANYA bila
+# teksnya memuat #KSO, supaya WRG-OS (Komite KSO) tetap menerimanya.
+# Voice note DM tidak ikut (media tak diunduh untuk DM terblokir).
+# ============================================================
+SENTINEL2="WRG_MONITOR_TAP_V2_DM_KSO"
+for TARGET in "${CANDIDATES[@]}"; do
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL2" "$TARGET"; then
+    echo "v Tap V2 sudah ada: $SHORT"
+    continue
+  fi
+  echo "-> Menambal V2: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig-v2"
+  python3 - "$TARGET" <<'WRG_TAP2_PY'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+anchor = "\t\tif (!access.allowed) return null;\n"
+if src.count(anchor) != 1:
+    sys.exit("anchor 'if (!access.allowed) return null;' tidak tunggal — tambal V2 manual")
+patch = (
+    "\t\t/* WRG_MONITOR_TAP_V2_DM_KSO — DM terblokir (di luar allowFrom) yang memuat #KSO tetap ditulis ke capture. */\n"
+    "\t\tif (!access.allowed && !group && !msg.key?.fromMe) try {\n"
+    "\t\t\tconst _m = msg.message ?? {};\n"
+    "\t\t\tconst _t = _m.conversation ?? _m.extendedTextMessage?.text ?? \"\";\n"
+    "\t\t\tif (/#\\s*kso\\b/i.test(_t)) {\n"
+    "\t\t\t\tconst _ts = typeof messageTimestampMs === \"number\" ? messageTimestampMs : Date.now();\n"
+    "\t\t\t\tconst _dir = \"/Users/development/.openclaw/tmp/wrg-monitor/messages/\" + new Date(_ts).toISOString().slice(0, 10);\n"
+    "\t\t\t\t_wrgMkdir(_dir, { recursive: true });\n"
+    "\t\t\t\t_wrgAppend(_dir + \"/\" + String(from).replace(/[^A-Za-z0-9._@-]/g, \"_\") + \".jsonl\", JSON.stringify({\n"
+    "\t\t\t\t\tts: new Date(_ts).toISOString(), ts_ms: _ts, chat_type: \"direct\", group_jid: null,\n"
+    "\t\t\t\t\tsender: from, sender_name: msg.pushName ?? null, to: \"me\", body: _t,\n"
+    "\t\t\t\t\tmedia_type: null, media_path: null, media_filename: null, message_id: id ?? null,\n"
+    "\t\t\t\t\tmentioned_jids: [], blocked_dm: true\n"
+    "\t\t\t\t}) + \"\\n\");\n"
+    "\t\t\t}\n"
+    "\t\t} catch (_wrgErr) { try { process.stderr.write(\"[WRG_TAP2_ERR] \" + String(_wrgErr && _wrgErr.message || _wrgErr) + \"\\n\"); } catch (_) {} }\n"
+)
+src = src.replace(anchor, patch + anchor, 1)
+open(path, "w").write(src)
+print("patch V2 applied")
+WRG_TAP2_PY
+  if grep -q "$SENTINEL2" "$TARGET" && grep -q "WRG_MONITOR_TAP_V1 import" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v V2 terpasang & sintaks valid"
+  else
+    echo "   x verifikasi V2 gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig-v2" "$TARGET"
     RC=1
   fi
 done
