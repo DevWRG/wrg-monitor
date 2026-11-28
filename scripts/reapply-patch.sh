@@ -224,6 +224,77 @@ WRG_TAP3_PY
   fi
 done
 
+# ============================================================
+# TAP V4 (2026-11-28) — tumpukan offline yang dibuang filter "append basi".
+# Setelah reconnect, WhatsApp mengirim pesan yang tertahan sebagai upsert
+# `append`. openclaw menyelesaikan (membuang) append yang lebih tua dari
+# connectedAt-60s (shouldSkipStaleAppend; 2026.11.x: maks 20 menit) SEBELUM tap
+# V1 — gangguan 26–27 Nov kehilangan 420 pesan grup begini (telat 3 m–17 j).
+# V4 tetap tidak membalas, tapi mengunduh media & menulis pesannya ke
+# ~/.openclaw/tmp/wrg-monitor/backlog/<tanggal-UTC-TIBA>/<jid>.jsonl dengan
+# offline_backlog:true. Dir TERPISAH dari messages/ supaya bridge lama tak
+# meneruskannya ke /webhooks/wa (yang membalas); wa-bridge baru mengirimnya ke
+# /webhooks/wa/backlog (simpan saja). Batas umur 7 hari. Log: [WRG_TAP4].
+# Upstream: openclaw/openclaw#50093.
+# ============================================================
+SENTINEL4="WRG_MONITOR_TAP_V4_OFFLINE_BACKLOG"
+for TARGET in "${CANDIDATES[@]}"; do
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL4" "$TARGET"; then
+    echo "v Tap V4 sudah ada: $SHORT"
+    continue
+  fi
+  echo "-> Menambal V4: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig-v4"
+  python3 - "$TARGET" <<'WRG_TAP4_PY'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+anchor = "\t\tif (context.skipStaleAppend === true) {\n"
+if src.count(anchor) != 1:
+    sys.exit("anchor 'if (context.skipStaleAppend === true)' tidak tunggal — tambal V4 manual")
+for need in ("enrichWhatsAppInboundMessage(", "_wrgAppend", "_wrgMkdir"):
+    if need not in src:
+        sys.exit(f"'{need}' tidak ditemukan — V1 belum terpasang / struktur berubah, tambal V4 manual")
+patch = (
+    "\t\t\t/* WRG_MONITOR_TAP_V4_OFFLINE_BACKLOG — append basi (tumpukan offline) tetap ditulis ke backlog/, tanpa balasan. */\n"
+    "\t\t\tif (!msg.key?.fromMe) try {\n"
+    "\t\t\t\tconst _arr = Date.now();\n"
+    "\t\t\t\tconst _tsm = typeof inbound.messageTimestampMs === \"number\" ? inbound.messageTimestampMs : _arr;\n"
+    "\t\t\t\tif (_arr - _tsm <= 7 * 864e5) {\n"
+    "\t\t\t\t\tconst _en = await enrichWhatsAppInboundMessage({ msg, sock, mediaMaxMb: options.mediaMaxMb, logVerbose: () => {} });\n"
+    "\t\t\t\t\tif (_en) {\n"
+    "\t\t\t\t\t\tconst _gid = inbound.from;\n"
+    "\t\t\t\t\t\tconst _dir = \"/Users/development/.openclaw/tmp/wrg-monitor/backlog/\" + new Date(_arr).toISOString().slice(0, 10);\n"
+    "\t\t\t\t\t\t_wrgMkdir(_dir, { recursive: true });\n"
+    "\t\t\t\t\t\t_wrgAppend(_dir + \"/\" + String(_gid).replace(/[^A-Za-z0-9._@-]/g, \"_\") + \".jsonl\", JSON.stringify({\n"
+    "\t\t\t\t\t\t\tts: new Date(_tsm).toISOString(), ts_ms: _tsm,\n"
+    "\t\t\t\t\t\t\tchat_type: String(_gid).endsWith(\"@g.us\") ? \"group\" : \"direct\",\n"
+    "\t\t\t\t\t\t\tgroup_jid: String(_gid).endsWith(\"@g.us\") ? _gid : null,\n"
+    "\t\t\t\t\t\t\tsender: _gid, sender_name: msg.pushName ?? null, to: self.e164 ?? \"me\",\n"
+    "\t\t\t\t\t\t\tbody: _en.body, media_type: _en.mediaType ?? null, media_path: _en.mediaPath ?? null,\n"
+    "\t\t\t\t\t\t\tmedia_filename: _en.mediaFileName ?? null, message_id: inbound.id ?? null,\n"
+    "\t\t\t\t\t\t\tmentioned_jids: Array.isArray(_en.mentionedJids) ? _en.mentionedJids : [],\n"
+    "\t\t\t\t\t\t\toffline_backlog: true, arrived_ms: _arr\n"
+    "\t\t\t\t\t\t}) + \"\\n\");\n"
+    "\t\t\t\t\t\tprocess.stderr.write(\"[WRG_TAP4] backlog \" + String(_gid) + \" \" + String(inbound.id) + \" telat \" + Math.round((_arr - _tsm) / 6e4) + \"m\" + (_en.mediaType ? \" \" + _en.mediaType : \"\") + \"\\n\");\n"
+    "\t\t\t\t\t}\n"
+    "\t\t\t\t}\n"
+    "\t\t\t} catch (_wrgErr) { try { process.stderr.write(\"[WRG_TAP4_ERR] \" + String(_wrgErr && _wrgErr.message || _wrgErr) + \"\\n\"); } catch (_) {} }\n"
+)
+src = src.replace(anchor, anchor + patch, 1)
+open(path, "w").write(src)
+print("patch V4 applied")
+WRG_TAP4_PY
+  if grep -q "$SENTINEL4" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v V4 terpasang & sintaks valid"
+  else
+    echo "   x verifikasi V4 gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig-v4" "$TARGET"
+    RC=1
+  fi
+done
+
 [ "$RC" -eq 0 ] || exit "$RC"
 
 cat <<'WRG_HINT'
@@ -235,6 +306,7 @@ LaunchAgent ai.openclaw.gateway — JANGAN kill+nohup, nanti dua instans):
 Verifikasi:
   grep "Listening for WhatsApp inbound" ~/Library/Logs/openclaw/gateway.log | tail -1
   grep "WRG_TAP3" ~/Library/Logs/openclaw/gateway.log | tail   # stub dekripsi yang dilewati V3
+  grep "WRG_TAP4" ~/Library/Logs/openclaw/gateway.log | tail   # tumpukan offline yang ditulis V4
   ls -lt ~/.openclaw/tmp/wrg-monitor/messages/$(date -u +%F)/ | head -3
 
 Baris "Listening" harus berbunyi "DM + all groups". Kalau "DM + N configured
