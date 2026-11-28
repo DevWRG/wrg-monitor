@@ -178,16 +178,63 @@ WRG_TAP2_PY
   fi
 done
 
+# ============================================================
+# TAP V3 (2026-11-28) — lewati stub CIPHERTEXT sebelum masuk antrean ingress.
+# Kalau Baileys gagal mendekripsi, ia minta kirim ulang ke pengirim TAPI tetap
+# meng-upsert stub kosong (messageStubType=2, tanpa message) ber-ID asli. openclaw
+# memasukkan stub itu ke antrean durable, menyelesaikannya (isi kosong → tak
+# diproses), lalu pesan asli hasil kirim ulang — ID sama — ditolak sebagai
+# duplikat "completed" (retensi 7 hari). Foto hilang tanpa jejak (insiden 27 Nov:
+# 15 foto, 48% foto HD). Dengan V3 stub tak pernah diantrekan, jadi kiriman ulang
+# yang terdekripsi masuk normal. Tiap stub yang dilewati dicatat [WRG_TAP3].
+# ============================================================
+SENTINEL3="WRG_MONITOR_TAP_V3_SKIP_CIPHERTEXT"
+for TARGET in "${CANDIDATES[@]}"; do
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL3" "$TARGET"; then
+    echo "v Tap V3 sudah ada: $SHORT"
+    continue
+  fi
+  echo "-> Menambal V3: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig-v3"
+  python3 - "$TARGET" <<'WRG_TAP3_PY'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+anchor = "\t\tfor (const msg of upsert.messages ?? []) {\n"
+if src.count(anchor) != 1:
+    sys.exit("anchor 'for (const msg of upsert.messages ?? [])' tidak tunggal — tambal V3 manual")
+patch = (
+    "\t\t\t/* WRG_MONITOR_TAP_V3_SKIP_CIPHERTEXT — stub gagal-dekripsi jangan diantrekan; kiriman ulang ber-ID sama akan masuk normal. */\n"
+    "\t\t\tif (msg?.messageStubType === 2 && !msg.message) {\n"
+    "\t\t\t\ttry { process.stderr.write(\"[WRG_TAP3] stub CIPHERTEXT dilewati \" + String(msg.key?.remoteJid) + \" \" + String(msg.key?.id) + \" \" + JSON.stringify(msg.messageStubParameters ?? []) + \"\\n\"); } catch (_) {}\n"
+    "\t\t\t\tcontinue;\n"
+    "\t\t\t}\n"
+)
+src = src.replace(anchor, anchor + patch, 1)
+open(path, "w").write(src)
+print("patch V3 applied")
+WRG_TAP3_PY
+  if grep -q "$SENTINEL3" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v V3 terpasang & sintaks valid"
+  else
+    echo "   x verifikasi V3 gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig-v3" "$TARGET"
+    RC=1
+  fi
+done
+
 [ "$RC" -eq 0 ] || exit "$RC"
 
 cat <<'WRG_HINT'
 
-Restart gateway supaya plugin dimuat ulang:
-  for p in $(pgrep -f openclaw-gateway); do kill $p; done
-  cd ~ && nohup openclaw gateway --port 18789 > /tmp/gw.log 2>&1 &
+Restart gateway supaya plugin dimuat ulang (gateway dijalankan launchd,
+LaunchAgent ai.openclaw.gateway — JANGAN kill+nohup, nanti dua instans):
+  launchctl kickstart -k gui/$(id -u)/ai.openclaw.gateway
 
 Verifikasi:
-  grep "Listening for WhatsApp inbound" /tmp/gw.log
+  grep "Listening for WhatsApp inbound" ~/Library/Logs/openclaw/gateway.log | tail -1
+  grep "WRG_TAP3" ~/Library/Logs/openclaw/gateway.log | tail   # stub dekripsi yang dilewati V3
   ls -lt ~/.openclaw/tmp/wrg-monitor/messages/$(date -u +%F)/ | head -3
 
 Baris "Listening" harus berbunyi "DM + all groups". Kalau "DM + N configured
