@@ -144,12 +144,20 @@ for TARGET in "${CANDIDATES[@]}"; do
 import sys
 path = sys.argv[1]
 src = open(path).read()
-anchor = "\t\tif (!access.allowed) return null;\n"
-if src.count(anchor) != 1:
-    sys.exit("anchor 'if (!access.allowed) return null;' tidak tunggal — tambal V2 manual")
+# Jangkar 2026.9.x: tepat sebelum `if (!access.allowed) return null;`.
+# Jangkar 2026.11.x: gerbang akses dirombak; tambal tepat SESUDAH
+# `const { senderAccess } = ingressAccess;` dengan syarat decision !== "allow".
+anchor_old = "\t\tif (!access.allowed) return null;\n"
+anchor_new = "\t\tconst { senderAccess } = ingressAccess;\n"
+if src.count(anchor_old) == 1:
+    anchor, after, cond = anchor_old, False, "!access.allowed && !group && !msg.key?.fromMe"
+elif src.count(anchor_new) == 1:
+    anchor, after, cond = anchor_new, True, "!group && !isFromMe && senderAccess.decision !== \"allow\""
+else:
+    sys.exit("jangkar V2 (access.allowed / senderAccess) tidak tunggal — tambal V2 manual")
 patch = (
     "\t\t/* WRG_MONITOR_TAP_V2_DM_KSO — DM terblokir (di luar allowFrom) yang memuat #KSO tetap ditulis ke capture. */\n"
-    "\t\tif (!access.allowed && !group && !msg.key?.fromMe) try {\n"
+    "\t\tif (" + cond + ") try {\n"
     "\t\t\tconst _m = msg.message ?? {};\n"
     "\t\t\tconst _t = _m.conversation ?? _m.extendedTextMessage?.text ?? \"\";\n"
     "\t\t\tif (/#\\s*kso\\b/i.test(_t)) {\n"
@@ -165,7 +173,7 @@ patch = (
     "\t\t\t}\n"
     "\t\t} catch (_wrgErr) { try { process.stderr.write(\"[WRG_TAP2_ERR] \" + String(_wrgErr && _wrgErr.message || _wrgErr) + \"\\n\"); } catch (_) {} }\n"
 )
-src = src.replace(anchor, patch + anchor, 1)
+src = src.replace(anchor, (anchor + patch) if after else (patch + anchor), 1)
 open(path, "w").write(src)
 print("patch V2 applied")
 WRG_TAP2_PY
@@ -294,6 +302,58 @@ WRG_TAP4_PY
     RC=1
   fi
 done
+
+# ============================================================
+# TAP V5 (2026-12-01) — versi WA Web live, bukan konstanta bawaan Baileys.
+# Sejak 1 Des 2026 ±07.15 WIB WhatsApp menolak (405 "Connection Failure",
+# client_too_old) versi yang ditanam Baileys; gateway & `channels login` gagal
+# total, bahkan sesi baru tanpa kredensial. V5 membungkus
+# fetchLatestBaileysVersion di session.runtime-*.mjs supaya memakai
+# fetchLatestWaWebVersion() (web.whatsapp.com) dan jatuh ke versi Baileys bila
+# gagal. Hapus bila rilis Baileys/openclaw sudah memperbaikinya.
+# ============================================================
+SENTINEL5="WRG_MONITOR_TAP_V5_LIVE_WA_VERSION"
+while IFS= read -r TARGET; do
+  [ -n "$TARGET" ] || continue
+  case "$TARGET" in *.wrg-orig*) continue ;; esac
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL5" "$TARGET"; then
+    echo "v Tap V5 sudah ada: $SHORT"
+    continue
+  fi
+  grep -q 'fetchLatestBaileysVersion, ' "$TARGET" || continue
+  echo "-> Menambal V5: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig-v5"
+  python3 - "$TARGET" <<'WRG_TAP5_PY'
+import re, sys
+path = sys.argv[1]
+src = open(path).read()
+m = re.search(r'^import \{([^}]*)\bfetchLatestBaileysVersion, ([^}]*)\} from "baileys";\n', src, re.M)
+if not m or "fetchLatestWaWebVersion" in m.group(0):
+    sys.exit("import baileys dengan fetchLatestBaileysVersion tidak ditemukan — tambal V5 manual")
+imp = m.group(0).replace("fetchLatestBaileysVersion, ", "fetchLatestBaileysVersion as _wrgFetchBaileysVersion, fetchLatestWaWebVersion as _wrgFetchWaWebVersion, ", 1)
+wrap = (
+    "/* WRG_MONITOR_TAP_V5_LIVE_WA_VERSION (2026-12-01) — WhatsApp menolak (405) versi WA Web bawaan Baileys sejak 1 Des 07.15 WIB.\n"
+    "   Pakai versi live dari web.whatsapp.com; jatuh ke versi Baileys bila gagal. Hapus bila Baileys rilis perbaikan. */\n"
+    "async function fetchLatestBaileysVersion(...args) {\n"
+    "\ttry { const r = await _wrgFetchWaWebVersion({}); if (r && Array.isArray(r.version) && r.isLatest !== false) return r; } catch (_e) {}\n"
+    "\treturn await _wrgFetchBaileysVersion(...args);\n"
+    "}\n"
+)
+src = src.replace(m.group(0), imp + wrap, 1)
+open(path, "w").write(src)
+print("patch V5 applied")
+WRG_TAP5_PY
+  if grep -q "$SENTINEL5" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v V5 terpasang & sintaks valid"
+  else
+    echo "   x verifikasi V5 gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig-v5" "$TARGET"
+    RC=1
+  fi
+done < <(
+  ls -1 "$HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/whatsapp/dist/.setup/session.runtime-*.mjs 2>/dev/null || true
+)
 
 [ "$RC" -eq 0 ] || exit "$RC"
 
