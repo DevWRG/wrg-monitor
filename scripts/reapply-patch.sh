@@ -355,6 +355,47 @@ done < <(
   ls -1 "$HOME"/.openclaw/npm/projects/*/node_modules/@openclaw/whatsapp/dist/.setup/session.runtime-*.mjs 2>/dev/null || true
 )
 
+# ============================================================
+# TAP V6 (2026-12-14) — nama grup (subject) ikut ditulis ke capture.
+# inbound.groupSubject sudah diambil openclaw dari metadata grup Baileys, tapi
+# V1/V4 tak menuliskannya → grup yang sesi agennya tak pernah terbuka tampil
+# sebagai JID angka di dashboard. V6 menambah field group_subject di V1 & V4;
+# wrg-os (/webhooks/wa) menyimpannya ke wa_group_subject (migrasi 349).
+# Butuh V1 (dan V4 bila ada) terpasang lebih dulu.
+# ============================================================
+SENTINEL6="WRG_MONITOR_TAP_V6_GROUP_SUBJECT"
+for TARGET in "${CANDIDATES[@]}"; do
+  SHORT="${TARGET#$HOME/}"
+  if grep -q "$SENTINEL6" "$TARGET"; then
+    echo "v Tap V6 sudah ada: $SHORT"
+    continue
+  fi
+  echo "-> Menambal V6: $SHORT"
+  cp "$TARGET" "${TARGET}.wrg-orig-v6"
+  python3 - "$TARGET" <<'WRG_TAP6_PY'
+import sys
+path = sys.argv[1]
+src = open(path).read()
+add = "group_subject: inbound.groupSubject ?? null, /* WRG_MONITOR_TAP_V6_GROUP_SUBJECT */ "
+v1 = "\t\t\t\tsender_name: msg.pushName ?? null,\n"
+if src.count(v1) != 1:
+    sys.exit("jangkar V1 'sender_name: msg.pushName ?? null,' tidak tunggal — tambal V6 manual")
+src = src.replace(v1, "\t\t\t\tsender_name: msg.pushName ?? null, " + add.rstrip() + "\n", 1)
+v4 = "sender: _gid, sender_name: msg.pushName ?? null, to: self.e164 ?? \"me\",\n"
+if src.count(v4) == 1:
+    src = src.replace(v4, "sender: _gid, sender_name: msg.pushName ?? null, " + add + "to: self.e164 ?? \"me\",\n", 1)
+open(path, "w").write(src)
+print("patch V6 applied")
+WRG_TAP6_PY
+  if grep -q "$SENTINEL6" "$TARGET" && node --check "$TARGET" >/dev/null 2>&1; then
+    echo "   v V6 terpasang & sintaks valid"
+  else
+    echo "   x verifikasi V6 gagal - mengembalikan cadangan" >&2
+    mv "${TARGET}.wrg-orig-v6" "$TARGET"
+    RC=1
+  fi
+done
+
 [ "$RC" -eq 0 ] || exit "$RC"
 
 cat <<'WRG_HINT'
@@ -367,6 +408,7 @@ Verifikasi:
   grep "Listening for WhatsApp inbound" ~/Library/Logs/openclaw/gateway.log | tail -1
   grep "WRG_TAP3" ~/Library/Logs/openclaw/gateway.log | tail   # stub dekripsi yang dilewati V3
   grep "WRG_TAP4" ~/Library/Logs/openclaw/gateway.log | tail   # tumpukan offline yang ditulis V4
+  grep -h group_subject ~/.openclaw/tmp/wrg-monitor/messages/$(date -u +%F)/*.jsonl | tail -1   # V6
   ls -lt ~/.openclaw/tmp/wrg-monitor/messages/$(date -u +%F)/ | head -3
 
 Baris "Listening" harus berbunyi "DM + all groups". Kalau "DM + N configured
